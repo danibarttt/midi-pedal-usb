@@ -1,19 +1,38 @@
-# Pedale di espressione BLE MIDI (ESP32)
+# Pedale di espressione MIDI via cavo USB (ESP32)
 
 Firmware per un pedale di espressione DIY basato su ESP32: legge un potenziometro
 (M-Audio EX-P) su GPIO34 e invia la posizione come MIDI Control Change 11
-(Expression), canale 1, valori 0-127, via Bluetooth LE MIDI.
-Un display OLED 0,96" I2C: se il Bluetooth non è collegato mostra solo
-`BT: in attesa`; quando è collegato mostra lo stato del wah (`ACCESO` /
+(Expression), canale 1, valori 0-127, **via cavo USB** (nessun Bluetooth).
+Un display OLED 0,96" I2C: se il bridge sul Mac non è attivo mostra solo
+`USB: in attesa`; quando è collegato mostra lo stato del wah (`ACCESO` /
 `SPENTO` in grande) e in piccolo il valore MIDI corrente inviato (solo quando
 il wah è acceso, altrimenti `MIDI --`).
+
+## Come funziona il collegamento via cavo
+
+L'ESP32-WROOM-32 **non ha USB nativo** (la porta micro-USB della scheda passa
+da un chip USB-seriale): non può quindi presentarsi da solo come dispositivo
+USB MIDI. La soluzione, senza aggiungere hardware:
+
+1. Il firmware scrive sulla seriale USB (115200 baud) i messaggi MIDI come byte
+   standard (`B0 <cc> <valore>`, cioè Control Change canale 1).
+2. Sul Mac gira un piccolo bridge Python (`tools/midi-bridge/bridge.py`) che
+   legge quei byte dalla porta seriale e li inoltra a una **porta MIDI virtuale
+   di macOS** chiamata `Pedale Expr`, visibile ad AmpliTube e a MIDI Monitor.
+3. Il bridge manda alla scheda un heartbeat (`0xF8`) ogni 500 ms: quando il
+   firmware lo riceve capisce di essere collegato (`USB` ok) e mostra lo stato
+   del wah; se il bridge non c'è, dopo 2 s mostra `USB: in attesa`.
+
+Il bridge parte da solo a ogni login (LaunchAgent `com.daniele.pedale-midi`) e
+si ricollega da solo quando la scheda viene staccata/riattaccata.
 
 ## Hardware
 
 | Parte | Dettaglio |
 | --- | --- |
 | Scheda | LAFVIN ESP32 ESP-WROOM-32 DevKit, 30 pin, micro-USB |
-| Alimentazione | power bank USB tramite porta micro-USB della scheda |
+| Alimentazione | USB dal MacBook (cavo dati, niente power bank) |
+| Cavo | micro-USB dati collegato al MacBook |
 
 ### Collegamenti
 
@@ -38,11 +57,13 @@ Sono usati GPIO21/22 di default per l'I2C hardware dell'ESP32.
 | `arduino-cli` | 1.6.1 (macOS arm64) |
 | Core `esp32:esp32` | 3.3.12 |
 | `U8g2` (olikraus) | 2.36.19 |
-| `ESP32-BLE-MIDI` (max22-) | 0.4.0 |
-| `NimBLE-Arduino` | 2.6.1 (dipendenza automatica di ESP32-BLE-MIDI) |
+| Python (bridge) | 3.9 (venv locale, macOS) |
+| `pyserial` | 3.5 |
+| `python-rtmidi` | 1.5.8 |
 
 FQBN: `esp32:esp32:esp32` ("ESP32 Dev Module").
-Le versioni sono fissate anche in `sketch.yaml` nella profile `pedale`.
+Le versioni sono fissate anche in `sketch.yaml` nella profile `pedale`
+(la libreria BLE MIDI non serve più).
 
 ## Installazione dell'ambiente
 
@@ -50,7 +71,7 @@ Le versioni sono fissate anche in `sketch.yaml` nella profile `pedale`.
 brew install arduino-cli
 arduino-cli core update-index
 arduino-cli core install esp32:esp32@3.3.12
-arduino-cli lib install "U8g2@2.36.19" "ESP32-BLE-MIDI@0.4.0"
+arduino-cli lib install "U8g2@2.36.19"
 ```
 
 In alternativa, dalla cartella dello sketch si può usare il profilo di
@@ -58,6 +79,27 @@ In alternativa, dalla cartella dello sketch si può usare il profilo di
 
 ```bash
 arduino-cli compile --profile pedale
+```
+
+### Installazione del bridge sul Mac (una volta sola)
+
+```bash
+cd tools/midi-bridge
+./install.sh
+```
+
+Lo script crea un venv locale con `pyserial` e `python-rtmidi`, installa il
+LaunchAgent `com.daniele.pedale-midi` (parte da solo a ogni login, log in
+`~/Library/Logs/pedale-midi-bridge.log`) e lo avvia subito. La porta MIDI
+virtuale `Pedale Expr` compare in AmpliTube / MIDI Monitor pochi secondi dopo
+aver collegato il cavo USB.
+
+Per avviarlo a mano (senza servizio): `./run.sh`.
+Per rimuovere il servizio:
+
+```bash
+launchctl unload -w ~/Library/LaunchAgents/com.daniele.pedale-midi.plist
+rm ~/Library/LaunchAgents/com.daniele.pedale-midi.plist
 ```
 
 ## Compilazione
@@ -69,7 +111,7 @@ arduino-cli compile --fqbn esp32:esp32:esp32
 
 ## Caricamento (upload)
 
-Collega la scheda via USB, poi:
+Collega la scheda via cavo USB al Mac, poi:
 
 ```bash
 arduino-cli board list
@@ -86,9 +128,13 @@ colleghi il cavo, poi rilascialo e riprova l'upload. Alcuni DevKit LAFVIN
 usano il chip USB-serial CH340 (driver disponibile su macOS); altri usano
 CP2102.
 
+Durante l'upload il bridge perde la seriale per qualche secondo e si
+ricollega da solo; se serve, controlla il log
+`~/Library/Logs/pedale-midi-bridge.log`.
+
 ## Calibrazione
 
-Il display del firmware normale mostra solo stato BT, stato wah e valore MIDI.
+Il display del firmware normale mostra solo stato USB, stato wah e valore MIDI.
 I valori di calibrazione sono già impostati nel codice per il prototipo
 (M-Audio EX-P): `ADC_MIN = 0`, `ADC_MAX = 3825`, `INVERTI = false`
 (valore MIDI 0 a pedale giù, 127 a pedale su).
@@ -121,18 +167,18 @@ e che l'indirizzo I2C sia 0x3C.
 
 ## Uso con macOS e AmpliTube 5
 
-1. Accendi la scheda (power bank o USB). Il display mostra `BT: in attesa`.
-2. Su macOS apri **Utility Audio MIDI** → menu **Finestra** → **Mostra MIDI
-   Studio** → icona **Bluetooth** nella barra strumenti (finestra
-   "Configurazione Bluetooth").
-3. Nella finestra Bluetooth MIDI seleziona il dispositivo trovato (spesso
-   mostrato con un UUID finché non è connesso) e clicca **Connetti**.
-   Il display mostra `BT: connesso`.
-4. In AmpliTube 5 (standalone) apri **AUDIO/MIDI** e imposta **MIDI Input**
-   su `ANY` (o seleziona il pedale). Usa **MIDI Learn** sul controllo wah
+1. Collega la scheda al MacBook con il cavo micro-USB dati (la porta MIDI
+   virtuale `Pedale Expr` viene creata dal bridge che parte da solo; se il
+   display mostra `USB: in attesa`, il bridge non è attivo: vedi log e
+   `tools/midi-bridge/install.sh`).
+2. In AmpliTube 5 (standalone) apri **AUDIO/MIDI** e imposta **MIDI Input** su
+   `ANY` (o seleziona `Pedale Expr`). Usa **MIDI Learn** sul controllo wah
    muovendo il pedale (canale 1, CC 11).
-5. Se il valore MIDI non arriva, controllalo con **MIDI Monitor** di Snoize
-   e verifica che il dispositivo sia connesso in Configurazione Bluetooth.
+3. Se il valore MIDI non arriva, controllalo con **MIDI Monitor** di Snoize:
+   devi vedere la porta `Pedale Expr` e i `Control Change` al muovere il pedale.
+
+Nessun accoppiamento Bluetooth, nulla da riconnettere dopo un upload: se il
+cavo resta collegato il pedale riprende da solo appena la scheda si riavvia.
 
 ## Accensione/spegnimento del wah (auto-engage)
 
@@ -143,7 +189,7 @@ più di 1 secondo. A ogni cambio di stato viene inviato un Control Change sul
 invertito, quindi il firmware invia **0 = wah acceso** (non bypassato) e
 **127 = wah spento** (bypassato). Sul display
 compare `ACCESO` / `SPENTO` e, se acceso, il valore MIDI in piccolo (lo stato
-Bluetooth non viene mostrato quando è connesso).
+del collegamento non viene mostrato quando è attivo).
 
 In AmpliTube l'assegnazione va fatta nella schermata **Impostazioni → CONTROL →
 CONTROL CHANGE → PRESET**, sulla riga **Wah Bypass** con **CC 20** (Receive
@@ -161,28 +207,25 @@ arduino-cli compile --fqbn esp32:esp32:esp32 ../tools/learn_cc20
 arduino-cli upload -p <porta> --fqbn esp32:esp32:esp32 ../tools/learn_cc20
 ```
 
-Ricollegate il Bluetooth, attivate il Learn del bypass in AmpliTube, aspettate
-2-3 secondi senza toccare il pedale, salvate il preset di AmpliTube e
-ricaricate il firmware principale. Dopo ogni upload la connessione BLE cade e
-va rifatta da Configurazione Bluetooth.
+Attivate il Learn del bypass in AmpliTube, aspettate 2-3 secondi senza toccare
+il pedale, salvate il preset di AmpliTube e ricaricate il firmware principale
+con lo stesso comando ma su `esp32-expression-pedal`.
 
 Nota: all'accensione il wah parte acceso; se il pedale è già a fondo corsa,
 dopo 1 secondo si spegne. Basta muovere il pedale perché torni acceso.
 I valori MIDI <= 1 vengono agganciati a 0 per evitare raffiche CC 11 0/1
 dovute al rumore dell'ADC a fondo corsa.
 
-Ogni volta che si ricarica il firmware la scheda si riavvia e la connessione
-BLE cade: riconnettersi dalla finestra Configurazione Bluetooth di macOS.
-
 ## Note sul comportamento
 
-- Il valore MIDI viene inviato solo quando cambia (e subito dopo una
-  riconnessione Bluetooth, per allineare il ricevitore alla posizione attuale).
+- Il valore MIDI viene inviato solo quando cambia (e subito dopo la
+  connessione del bridge, per allineare il ricevitore alla posizione attuale).
 - Il filtro è una media mobile esponenziale (`0.85` vecchio + `0.15` nuovo).
 - Il display si ridisegna al massimo ogni 60 ms per non bloccare l'invio MIDI;
   l'invio del CC avviene comunque nel loop ogni ~5 ms.
 - Verificato su hardware (prototipo con M-Audio EX-P, display 0,96", macOS):
-  lettura ADC, calibrazione, visualizzazione sul display, connessione BLE MIDI,
-  invio CC 11 e controllo del wah con MIDI Learn in AmpliTube 5.
-- Non verificati: uso prolungato con power bank e tenuta meccanica/stabilità
-  dell'enclosure (fuori ambito per ora).
+  lettura ADC, calibrazione, visualizzazione sul display, invio CC 11 e
+  controllo del wah con MIDI Learn in AmpliTube 5, bridge e porta virtuale
+  `Pedale Expr`.
+- Non verificati: uso prolungato e tenuta meccanica/stabilità dell'enclosure
+  (fuori ambito per ora).

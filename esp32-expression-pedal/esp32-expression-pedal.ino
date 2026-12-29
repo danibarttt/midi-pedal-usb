@@ -1,7 +1,13 @@
-// Pedale di espressione BLE MIDI con ESP32 e display OLED 0,96" I2C
-// Librerie (Gestione librerie di Arduino IDE):
-//   - "ESP32-BLE-MIDI" di max22-
+// Pedale di espressione MIDI via cavo USB con ESP32 e display OLED 0,96" I2C
+// Libreria necessaria (Gestione librerie di Arduino IDE):
 //   - "U8g2" di olikraus
+//
+// La scheda (ESP32-WROOM-32) non ha USB nativo: i messaggi MIDI escono come
+// byte MIDI standard sulla porta seriale USB (115200 baud) e vengono
+// trasformati in una porta MIDI virtuale di macOS dal piccolo bridge
+// "tools/midi-bridge/bridge.py", che gira sul Mac.
+// Il bridge invia anche un heartbeat (0xF8) ogni 500 ms: quando il firmware
+// lo riceve capisce di essere collegato e il display mostra lo stato del wah.
 //
 // Collegamenti (ESP32 DevKit classico):
 //   potenziometro estremo 1 -> 3V3
@@ -10,7 +16,6 @@
 //   consigliato: condensatore da 100 nF tra GPIO34 e GND
 //   display OLED: GND -> GND, VCC -> 3V3, SDA -> GPIO21, SCL -> GPIO22
 
-#include <BLEMidi.h>
 #include <U8g2lib.h>
 #include <Wire.h>
 
@@ -29,6 +34,9 @@ const int VALORE_WAH_ON = 0;
 const int VALORE_WAH_OFF = 127;
 const unsigned long TEMPO_ZERO_WAH = 1000; // ms a fondo corsa prima di spegnere
 const int SOGLIA_FONDO = 1;     // valore MIDI considerato fondo corsa
+// Il bridge sul Mac manda un heartbeat ogni 500 ms: se non arriva nulla per
+// questo tempo si considera il pedale scollegato (bridge non attivo).
+const unsigned long TIMEOUT_HEARTBEAT = 2000;
 
 // Calibrazione: leggi min e max sul display muovendo il pedale
 // tutto su e tutto giu, poi scrivili qui
@@ -49,20 +57,37 @@ bool inZero = false;
 bool zeroGiaTrig = false;
 unsigned long inizioZero = 0;
 // Gestione connessione: rinvia lo stato del wah poco dopo il collegamento
-// (il primo messaggio inviato subito alla connessione puo' andare perso
-// perche' il Mac non ha ancora sottoscritto le notifiche MIDI).
+// (il primo messaggio puo' andare perso mentre il bridge si aggancia).
 bool connessoPrec = false;
 bool reinvioStatoWah = false;
 unsigned long oraConnessione = 0;
+// Istante dell'ultimo byte ricevuto dal Mac (heartbeat del bridge)
+unsigned long ultimoHeartbeat = 0;
+
+// Invia un Control Change come byte MIDI standard (3 byte) sulla seriale USB
+void inviaCC(int cc, int v) {
+  Serial.write((uint8_t)(0xB0 | MIDI_CHANNEL));
+  Serial.write((uint8_t)cc);
+  Serial.write((uint8_t)v);
+}
+
+// Il pedale e' collegato se il bridge sul Mac sta inviando gli heartbeat
+bool leggiConnessione() {
+  while (Serial.available() > 0) {
+    Serial.read();
+    ultimoHeartbeat = millis();
+  }
+  return ultimoHeartbeat != 0 && (millis() - ultimoHeartbeat) < TIMEOUT_HEARTBEAT;
+}
 
 void disegna(bool connesso) {
   char buf[16];
   display.clearBuffer();
 
-  // Se il Bluetooth non e' collegato mostra solo lo stato BT
+  // Se il cavo/bridge non e' collegato mostra solo lo stato USB
   if (!connesso) {
     display.setFont(u8g2_font_6x10_tf);
-    display.drawStr(25, 36, "BT: in attesa");
+    display.drawStr(25, 36, "USB: in attesa");
     display.sendBuffer();
     return;
   }
@@ -84,14 +109,14 @@ void disegna(bool connesso) {
 }
 
 void setup() {
+  Serial.begin(115200);
+
   analogReadResolution(12);
   analogSetPinAttenuation(PIN_PEDALE, ADC_11db);
   filtrato = analogRead(PIN_PEDALE);
 
   display.begin();
   display.setBusClock(400000);
-
-  BLEMidiServer.begin("Pedale Expr");
 }
 
 void loop() {
@@ -113,7 +138,7 @@ void loop() {
   // invii CC 11 a raffica (0/1), cosa che confonde il MIDI Learn di AmpliTube
   if (valore <= SOGLIA_FONDO) valore = 0;
 
-  bool connesso = BLEMidiServer.isConnected();
+  bool connesso = leggiConnessione();
   unsigned long ora = millis();
   if (connesso && !connessoPrec) {
     oraConnessione = ora;
@@ -132,10 +157,8 @@ void loop() {
     if (!wahAttivo || uscitaDaZero) {
       wahAttivo = true;
       if (connesso) {
-        BLEMidiServer.controlChange(MIDI_CHANNEL, MIDI_CC_WAH, VALORE_WAH_ON);
+        inviaCC(MIDI_CC_WAH, VALORE_WAH_ON);
         inviatoStatoWah = true;
-        // Lascia il tempo al BLE di trasmettere prima del prossimo CC11
-        delay(10);
       }
     }
   } else {
@@ -148,9 +171,8 @@ void loop() {
       if (wahAttivo) {
         wahAttivo = false;
         if (connesso) {
-          BLEMidiServer.controlChange(MIDI_CHANNEL, MIDI_CC_WAH, VALORE_WAH_OFF);
+          inviaCC(MIDI_CC_WAH, VALORE_WAH_OFF);
           inviatoStatoWah = true;
-          delay(10);
         }
       }
     }
@@ -162,20 +184,18 @@ void loop() {
     inviatoStatoWah = false;
   } else {
     if (valore != ultimoValore) {
-      BLEMidiServer.controlChange(MIDI_CHANNEL, MIDI_CC, valore);
+      inviaCC(MIDI_CC, valore);
       ultimoValore = valore;
     }
     if (!inviatoStatoWah) {
-      BLEMidiServer.controlChange(MIDI_CHANNEL, MIDI_CC_WAH, wahAttivo ? VALORE_WAH_ON : VALORE_WAH_OFF);
+      inviaCC(MIDI_CC_WAH, wahAttivo ? VALORE_WAH_ON : VALORE_WAH_OFF);
       inviatoStatoWah = true;
-      delay(10);
     }
-    // Rinvia stato e posizione 500 ms dopo la connessione, quando le
-    // notifiche BLE MIDI sono sicuramente attive sul lato Mac.
+    // Rinvia stato e posizione 500 ms dopo la connessione, per essere sicuri
+    // che il bridge sia pronto a inoltrare i messaggi alla porta MIDI virtuale.
     if (reinvioStatoWah && ora - oraConnessione > 500) {
-      BLEMidiServer.controlChange(MIDI_CHANNEL, MIDI_CC_WAH, wahAttivo ? VALORE_WAH_ON : VALORE_WAH_OFF);
-      delay(10);
-      BLEMidiServer.controlChange(MIDI_CHANNEL, MIDI_CC, valore);
+      inviaCC(MIDI_CC_WAH, wahAttivo ? VALORE_WAH_ON : VALORE_WAH_OFF);
+      inviaCC(MIDI_CC, valore);
       ultimoValore = valore;
       inviatoStatoWah = true;
       reinvioStatoWah = false;

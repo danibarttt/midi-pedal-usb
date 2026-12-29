@@ -2,3 +2,5 @@ build/
 *.bin
 *.elf
 .DS_Store
+tools/midi-bridge/.venv/
+tools/midi-bridge/__pycache__/
